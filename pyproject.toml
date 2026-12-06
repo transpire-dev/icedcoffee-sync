@@ -1,6 +1,6 @@
 [project]
 name = "icedcoffee-sync"
-version = "0.1.0"
+version = "0.1.1"
 description = "Typed sync and async client for the Frappe and ERPNext REST API"
 readme = "README.md"
 authors = [{ name = "Gavin Carothers", email = "gavin@carothers.name" }]
