@@ -62,6 +62,14 @@ async def main():
 asyncio.run(main())
 ```
 
+Both clients send a read (any GET) again when the connection drops, times out
+or fails, or when the site answers 500, 502, 503 or 504: three attempts in all,
+0.5s and then 2s apart. Each retry is logged as a warning on the
+`icedcoffee_sync.frappe.client` logger. Writes are never sent twice, because
+the site may have committed one whose connection died, so they raise on the
+first failure. Pass `retry_delays=()` to turn retries off, or your own
+sequence of waits in seconds.
+
 - `icedcoffee_sync.frappe.access`: provision roles, permission grants, users and API keys, and probe that a key cannot submit.
 - `icedcoffee_sync.site.require_safe_site_url`: call before sending credentials. It refuses a URL that carries a credential, has no hostname, is not HTTPS on port 443, has a path, query or fragment past the site root, or names a host the caller refused. The clients do not call it for you.
 

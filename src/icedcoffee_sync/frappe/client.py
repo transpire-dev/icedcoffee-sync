@@ -6,8 +6,11 @@ the async client would need `asyncio.run()`, which fails inside a marimo
 notebook -- and notebooks are a first-class consumer.
 """
 
+import asyncio
 import dataclasses
-from collections.abc import AsyncIterator, Iterator
+import logging
+import time
+from collections.abc import AsyncIterator, Iterator, Sequence
 from typing import Any, Self
 
 import httpx2
@@ -15,6 +18,45 @@ import httpx2
 from icedcoffee_sync.frappe import request as req
 from icedcoffee_sync.frappe.lifecycle import SubmitNotPermittedError
 from icedcoffee_sync.frappe.response import envelope, has_next_page, unwrap
+
+_log = logging.getLogger(__name__)
+
+# A read that failed for a reason the next attempt may not share: the site or
+# the network fell over, not the request. Frappe Cloud drops the odd request
+# outright -- the connection closes with no response -- and a sync making
+# hundreds of reads would otherwise lose the whole run to one of them.
+#
+# Only a GET is sent again. A write whose connection died may already be
+# committed, and sending it twice can book it twice; it fails on the first
+# error, as it always has, and the caller decides. 429 is not here: Frappe's
+# rate limit resets over hours, so a retry seconds later only fails again.
+_TRANSIENT_STATUSES = frozenset({500, 502, 503, 504})
+_TRANSIENT_ERRORS = (httpx2.TimeoutException, httpx2.NetworkError, httpx2.RemoteProtocolError)
+
+# Seconds to wait before each further attempt at a read: three attempts in all.
+DEFAULT_RETRY_DELAYS: tuple[float, ...] = (0.5, 2.0)
+
+
+def _retry_wait(request: req.Request, attempt: int, delays: Sequence[float], failure: str) -> float | None:
+    """How long to wait before sending `request` again after failed `attempt`, or None when it must not be.
+
+    Logs each retry: one that then succeeds still means the site dropped a
+    request, and that should be visible to whoever runs the job.
+    """
+    if request.method != "GET" or attempt > len(delays):
+        return None
+    delay = delays[attempt - 1]
+    _log.warning(
+        "%s %s failed (%s); attempt %d of %d after %.1fs",
+        request.method,
+        request.path,
+        failure,
+        attempt + 1,
+        len(delays) + 1,
+        delay,
+    )
+    return delay
+
 
 # Both clients define a public `list` method, which shadows the builtin
 # `list` type within their class bodies under Python 3.14's lazy annotation
@@ -199,9 +241,16 @@ def _send_args(config: SiteConfig, request: req.Request) -> dict[str, Any]:
 class Client:
     """Synchronous Frappe client."""
 
-    def __init__(self, config: SiteConfig, *, transport: httpx2.BaseTransport | None = None) -> None:
+    def __init__(
+        self,
+        config: SiteConfig,
+        *,
+        transport: httpx2.BaseTransport | None = None,
+        retry_delays: Sequence[float] = DEFAULT_RETRY_DELAYS,
+    ) -> None:
         self._config = config
         self._http = httpx2.Client(timeout=config.timeout, transport=transport)
+        self._retry_delays = tuple(retry_delays)
 
     def __enter__(self) -> Self:
         return self
@@ -213,8 +262,27 @@ class Client:
         """Release the underlying connection pool."""
         self._http.close()
 
+    def _send(self, request: req.Request) -> httpx2.Response:
+        """Send `request`, sending a read again while it fails transiently and attempts remain."""
+        args = _send_args(self._config, request)
+        attempt = 1
+        while True:
+            try:
+                response = self._http.request(**args)
+            except _TRANSIENT_ERRORS as exc:
+                if (delay := _retry_wait(request, attempt, self._retry_delays, str(exc))) is None:
+                    raise
+            else:
+                if response.status_code not in _TRANSIENT_STATUSES:
+                    return response
+                failure = f"HTTP {response.status_code}"
+                if (delay := _retry_wait(request, attempt, self._retry_delays, failure)) is None:
+                    return response
+            time.sleep(delay)
+            attempt += 1
+
     def _run(self, request: req.Request) -> Any:
-        response = self._http.request(**_send_args(self._config, request))
+        response = self._send(request)
         return unwrap(response.status_code, response.text)
 
     def list(self, doctype: str, **kwargs: Any) -> Any:
@@ -326,7 +394,7 @@ class Client:
         server cap from the end of the result.
         """
         request = req.list_documents(doctype, limit=limit, start=start, **kwargs)
-        response = self._http.request(**_send_args(self._config, request))
+        response = self._send(request)
         payload = envelope(response.status_code, response.text)
         rows = payload["data"] if isinstance(payload, dict) and "data" in payload else payload
         return rows, has_next_page(payload)
@@ -364,13 +432,34 @@ class Client:
         is data a person can edit, and following it off-site would hand the
         credential to whoever it names. Validates against dot-segments and
         off-site URLs before sending any request. Streamed and capped at
-        `max_bytes`.
+        `max_bytes`. Sent again, from the first byte, when it fails transiently.
         """
         _validate_file_url(file_url, self._config.url)
-        args = _send_args(self._config, req.Request("GET", file_url))
+        request = req.Request("GET", file_url)
+        args = _send_args(self._config, request)
+        attempt = 1
+        while True:
+            try:
+                got = self._download_once(file_url, args, max_bytes=max_bytes)
+            except _TRANSIENT_ERRORS as exc:
+                if (delay := _retry_wait(request, attempt, self._retry_delays, str(exc))) is None:
+                    raise
+            else:
+                if isinstance(got, bytes):
+                    return got
+                if (
+                    got not in _TRANSIENT_STATUSES
+                    or (delay := _retry_wait(request, attempt, self._retry_delays, f"HTTP {got}")) is None
+                ):
+                    raise FileDownloadError(f"{file_url}: HTTP {got}")
+            time.sleep(delay)
+            attempt += 1
+
+    def _download_once(self, file_url: str, args: dict[str, Any], *, max_bytes: int) -> bytes | int:
+        """One attempt at the file: its bytes, or the status code of a response other than 200."""
         with self._http.stream("GET", args["url"], headers=args["headers"]) as response:
             if response.status_code != 200:
-                raise FileDownloadError(f"{file_url}: HTTP {response.status_code}")
+                return response.status_code
             chunks: list[bytes] = []
             size = 0
             for chunk in response.iter_bytes():
@@ -384,9 +473,16 @@ class Client:
 class AsyncClient:
     """Asynchronous Frappe client. Same surface as `Client`, awaitable."""
 
-    def __init__(self, config: SiteConfig, *, transport: httpx2.AsyncBaseTransport | None = None) -> None:
+    def __init__(
+        self,
+        config: SiteConfig,
+        *,
+        transport: httpx2.AsyncBaseTransport | None = None,
+        retry_delays: Sequence[float] = DEFAULT_RETRY_DELAYS,
+    ) -> None:
         self._config = config
         self._http = httpx2.AsyncClient(timeout=config.timeout, transport=transport)
+        self._retry_delays = tuple(retry_delays)
 
     async def __aenter__(self) -> Self:
         return self
@@ -398,8 +494,27 @@ class AsyncClient:
         """Release the underlying connection pool."""
         await self._http.aclose()
 
+    async def _send(self, request: req.Request) -> httpx2.Response:
+        """Send `request`, sending a read again while it fails transiently and attempts remain."""
+        args = _send_args(self._config, request)
+        attempt = 1
+        while True:
+            try:
+                response = await self._http.request(**args)
+            except _TRANSIENT_ERRORS as exc:
+                if (delay := _retry_wait(request, attempt, self._retry_delays, str(exc))) is None:
+                    raise
+            else:
+                if response.status_code not in _TRANSIENT_STATUSES:
+                    return response
+                failure = f"HTTP {response.status_code}"
+                if (delay := _retry_wait(request, attempt, self._retry_delays, failure)) is None:
+                    return response
+            await asyncio.sleep(delay)
+            attempt += 1
+
     async def _run(self, request: req.Request) -> Any:
-        response = await self._http.request(**_send_args(self._config, request))
+        response = await self._send(request)
         return unwrap(response.status_code, response.text)
 
     async def list(self, doctype: str, **kwargs: Any) -> Any:
@@ -508,7 +623,7 @@ class AsyncClient:
     async def list_page(self, doctype: str, limit: int, start: int, **kwargs: Any) -> tuple[_Rows, bool | None]:
         """One page of documents, plus whether the server says more remain."""
         request = req.list_documents(doctype, limit=limit, start=start, **kwargs)
-        response = await self._http.request(**_send_args(self._config, request))
+        response = await self._send(request)
         payload = envelope(response.status_code, response.text)
         rows = payload["data"] if isinstance(payload, dict) and "data" in payload else payload
         return rows, has_next_page(payload)
